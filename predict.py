@@ -1,11 +1,13 @@
 import os
 import tempfile
+import argparse
 from pathlib import Path
 
 import numpy as np
 import torch
 import rasterio
 from rasterio.windows import Window, from_bounds
+from rasterio.coords import BoundingBox
 from tqdm import tqdm
 
 from models.gap_net import Sentinel2ResUNet
@@ -22,6 +24,22 @@ OUT_NODATA = 255
 INTERNAL_NODATA = -9999.0
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--year", type=int, required=True)
+    p.add_argument("--spline-root", type=str, default=None)
+    p.add_argument("--s1-root", type=str, default=None)
+    p.add_argument("--model", type=str, default=None)
+    p.add_argument("--out", type=str, default=None)
+    p.add_argument("--threads", type=int, default=1)
+    p.add_argument("--tiles", nargs="*", default=None,
+                    help="Target tile names for this chunk. Omit for monolithic "
+                         "mode (predicts every tile found under --spline-root).")
+    p.add_argument("--tile-list-file", type=str, default=None,
+                    help="Alternative to --tiles: one tile name per line.")
+    return p.parse_args()
+
 
 
 def make_hann2d(size: int, eps: float = 1e-6) -> torch.Tensor:
@@ -266,6 +284,35 @@ def find_single_tif(folder: Path):
     if len(tif_files) > 1:
         raise RuntimeError(f"Multiple .tif files found in {folder}, please disambiguate: {tif_files}")
     return tif_files[0]
+
+
+def restrict_to_context(spline_paths, s1_paths, names, targets, halo_px):
+    """Keep only tiles that fall within `halo_px` pixels of a target tile's
+    bounds. targets: set of tile names to predict. Returns filtered
+    (spline_paths, s1_paths, names) covering targets + their neighbours."""
+    info = []
+    for n, sp, s1 in zip(names, spline_paths, s1_paths):
+        with rasterio.open(sp) as ds:
+            info.append((n, sp, s1, ds.bounds, ds.res[0]))
+
+    target_bounds = [b for n, _, _, b, _ in info if n in targets]
+    if not target_bounds:
+        raise ValueError(f"None of the requested target tiles {sorted(targets)} "
+                          f"were found among candidates {sorted(set(names))}")
+
+    def near(b, res):
+        pad = halo_px * res
+        return any(
+            b.left < t.right + pad and b.right > t.left - pad and
+            b.bottom < t.top + pad and b.top > t.bottom - pad
+            for t in target_bounds
+        )
+
+    kept = [(n, sp, s1) for n, sp, s1, b, res in info if near(b, res)]
+    if not kept:
+        raise ValueError("restrict_to_context filtered out everything — check tile names/paths")
+    names_f, sp_f, s1_f = zip(*[(n, sp, s1) for n, sp, s1 in kept])
+    return list(sp_f), list(s1_f), list(names_f)
 
 
 def build_temp_vrt(raster_paths, vrt_path: Path, reference_grid=None):
@@ -743,13 +790,28 @@ def predict_force_tiles_from_vrt_chunked(
             tqdm.write(f"Wrote {output_path}")
 
 def main():
-    spline_root = Path(config.PREDICTION_SPLINE_ROOT)
-    s1_root = Path(config.PREDICTION_S1_ROOT)
-    output_root = Path(config.PREDICTION_OUTPUT_ROOT)
-    years = getattr(config, "PREDICTION_YEARS", [2018])
 
-    model = load_model_for_inference(config.PREDICTION_MODEL)
-    tile_allow = load_tile_list()
+    args = parse_args()
+    torch.set_num_threads(args.threads)
+
+    spline_root = Path(args.spline_root or config.PREDICTION_SPLINE_ROOT)
+    s1_root = Path(args.s1_root or config.PREDICTION_S1_ROOT)
+    output_root = Path(args.out or config.PREDICTION_OUTPUT_ROOT)
+    model_path = args.model or config.PREDICTION_MODEL
+    years = getattr(config, "PREDICTION_YEARS", [2018])
+    years = [args.year]
+
+    targets = None
+    if args.tiles:
+        targets = set(args.tiles)
+    elif args.tile_list_file:
+        with open(args.tile_list_file) as f:
+            targets = set(line.strip() for line in f if line.strip())
+    # else: targets stays None -> monolithic, all tiles predicted
+
+    model = load_model_for_inference(model_path)
+
+    #tile_allow = load_tile_list()
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir = Path(tmpdir)
@@ -757,16 +819,25 @@ def main():
         for year in years:
             print(f"Preparing inputs for year {year}")
 
+            # Filtering will occur on a later step
             spline_paths, s1_paths, tile_names = collect_year_tile_pairs(
                 spline_root=spline_root,
                 s1_root=s1_root,
                 year=year,
-                tile_allow=tile_allow,
+                tile_allow=None,
             )
 
             if len(spline_paths) == 0:
                 print(f"No valid tiles found for year {year}")
                 continue
+
+            if targets is not None:
+                spline_paths, s1_paths, names = restrict_to_context(
+                    spline_paths, s1_paths, names,
+                    targets=targets, halo_px=HALO,
+                )
+                print(f"Context tiles for this chunk: {len(names)} "
+                      f"(targets: {len(targets)})")
 
             spline_vrt = tmpdir / f"spline_{year}.vrt"
             s1_vrt = tmpdir / f"s1_{year}.vrt"
@@ -790,12 +861,14 @@ def main():
                 spline_root=spline_root,
                 output_root=output_root,
                 year=year,
-                tile_allow=tile_allow,
+                tile_allow=targets,
             )
 
 
 if __name__ == "__main__":
+    """
     torch.set_num_threads(1)
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
+    """
     main()
