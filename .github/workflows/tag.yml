@@ -2,6 +2,7 @@ name: Git-Tag
 
 on:
   push:
+    branches: [main]
 
 jobs:
   tagging:
