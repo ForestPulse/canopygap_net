@@ -112,6 +112,9 @@ logging.info("Starting forest-weighted gap-fraction spline training run")
 # -----------------------------------------------------------------------------
 # Device and threads
 # -----------------------------------------------------------------------------
+use_s1 = bool(getattr(config, "USE_S1", True))
+logging.info(f"Using S1:{use_s1}")
+
 torch.set_num_threads(getattr(config, "NUM_THREADS", 30))
 
 requested_device = getattr(config, "DEVICE", "cuda")
@@ -150,15 +153,20 @@ logging.info(f"Train tiles: {len(train_ds)} | Val tiles: {len(val_ds)}")
 
 # Fail early if the dataset/model configuration is inconsistent.
 first_sample = train_ds[0]
-logging.info(
+
+shape_message = (
     "First sample: "
     f"S2={tuple(first_sample['s2'].shape)}, "
-    f"S1={tuple(first_sample['s1'].shape)}, "
     f"label={tuple(first_sample['label'].shape)}, "
     f"mask={tuple(first_sample['forest_mask'].shape)}, "
     f"forest_fraction="
     f"{first_sample['forest_mask'].float().mean().item():.4f}"
 )
+
+if use_s1:
+    shape_message += f", S1={tuple(first_sample['s1'].shape)}"
+
+logging.info(shape_message)
 
 if first_sample["s2"].shape[0] != config.NUM_BANDS:
     raise RuntimeError(
@@ -166,12 +174,11 @@ if first_sample["s2"].shape[0] != config.NUM_BANDS:
         f"{first_sample['s2'].shape[0]} channels."
     )
 
-if first_sample["s1"].shape[0] != config.S1_BANDS:
+if use_s1 and first_sample["s1"].shape[0] != config.S1_BANDS:
     raise RuntimeError(
         f"S1_BANDS={config.S1_BANDS}, but S1 contains "
         f"{first_sample['s1'].shape[0]} channels."
     )
-
 
 # -----------------------------------------------------------------------------
 # DataLoaders
@@ -239,6 +246,7 @@ logging.info(f"Fixed validation chips: {len(val_subset)} / {len(val_ds)}")
 model = Sentinel2ResUNet(
     in_channels=config.NUM_BANDS,
     s1_in_channels=config.S1_BANDS,
+    use_s1=use_s1,
 ).to(device)
 
 # -----------------------------------------------------------------------------
@@ -367,7 +375,12 @@ for epoch in range(config.EPOCHS):
 
     for step, batch in enumerate(train_loader):
         s2 = batch["s2"].to(device, non_blocking=True).float()
-        s1 = batch["s1"].to(device, non_blocking=True).float()
+
+        if use_s1:
+            s1 = batch["s1"].to(device, non_blocking=True).float()
+        else:
+            s1 = None
+
         y = batch["label"].to(device, non_blocking=True).float()
         forest_mask = batch["forest_mask"].to(
             device,
@@ -448,7 +461,12 @@ for epoch in range(config.EPOCHS):
         with torch.no_grad():
             for batch in val_loader:
                 s2 = batch["s2"].to(device, non_blocking=True).float()
-                s1 = batch["s1"].to(device, non_blocking=True).float()
+
+                if use_s1:
+                    s1 = batch["s1"].to(device, non_blocking=True).float()
+                else:
+                    s1 = None
+                
                 y = batch["label"].to(device, non_blocking=True).float()
                 forest_mask = batch["forest_mask"].to(
                     device,

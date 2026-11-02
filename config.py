@@ -16,6 +16,7 @@ LEARNING_RATE = 1e-4
 
 NUM_BANDS = 220
 S1_BANDS = 3
+USE_S1 = False
 
 DEVICE = "cuda"
 
