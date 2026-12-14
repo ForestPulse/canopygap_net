@@ -47,8 +47,9 @@ class AttentionGate(nn.Module):
         return x * psi + x
 
 class Sentinel2ResUNet(nn.Module):
-    def __init__(self, in_channels=220, s1_in_channels=3, base_channels=64):
+    def __init__(self, in_channels=220, s1_in_channels=3, base_channels=64, use_s1=True):
         super().__init__()
+        self.use_s1 = bool(use_s1)
         self.pool = nn.MaxPool2d(2)
 
         self.s2_stem = nn.Sequential(
@@ -57,17 +58,24 @@ class Sentinel2ResUNet(nn.Module):
             nn.ReLU(inplace=True),
         )
 
-        self.s1_stem = nn.Sequential(
-            nn.Conv2d(s1_in_channels, 32, kernel_size=3, padding=1),
-            nn.GroupNorm(8, 32),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(32, base_channels, kernel_size=3, padding=1),
-            nn.GroupNorm(8, base_channels),
-            nn.ReLU(inplace=True),
-        )
+        if self.use_s1:
+            self.s1_stem = nn.Sequential(
+                nn.Conv2d(s1_in_channels, 32, kernel_size=3, padding=1),
+                nn.GroupNorm(8, 32),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(32, base_channels, kernel_size=3, padding=1),
+                nn.GroupNorm(8, base_channels),
+                nn.ReLU(inplace=True),
+            )
+
+            fusion_input_channels = base_channels * 2
+
+        else:
+            self.s1_stem = None
+            fusion_input_channels = base_channels
 
         self.fuse0 = nn.Sequential(
-            nn.Conv2d(base_channels * 2, base_channels, kernel_size=1),
+            nn.Conv2d(fusion_input_channels, base_channels, kernel_size=1),
             nn.GroupNorm(8, base_channels),
             nn.ReLU(inplace=True),
         )
@@ -98,15 +106,26 @@ class Sentinel2ResUNet(nn.Module):
 
         self.final = nn.Conv2d(64, 1, kernel_size=1)
 
-    def forward(self, s2, s1):
+    def forward(self, s2, s1=None):
         """
         s2: (B, 220, 256, 256)
         s1: (B,   3, 256, 256)
         """
         s2f = self.s2_stem(s2)
-        s1f = self.s1_stem(s1)
 
-        x0 = self.fuse0(torch.cat([s2f, s1f], dim=1))
+        if self.use_s1:
+
+            if s1 is None:
+                raise ValueError("S1 input required when use_s1=True")
+
+            if s1.shape[0] != s2.shape[0] or s1.shape[2:] != s2.shape[2:]:
+                raise ValueError("S1 and S2 must have matching batch and spatial dimensions")
+
+            s1f = self.s1_stem(s1)
+            x0 = self.fuse0(torch.cat([s2f, s1f], dim=1))
+
+        else:
+            x0 = self.fuse0(s2f)
 
         e1a = self.enc1a(x0)
         e1b = self.enc1b(x0)
