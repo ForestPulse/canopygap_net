@@ -6,3 +6,6 @@ __pycache__/
 
 datasets/make_npz.py
 datasets/npz_dataset.py
+
+utils/cc_binweights.csv
+utils/cc_binweights.json

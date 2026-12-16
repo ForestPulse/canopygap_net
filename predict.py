@@ -2,6 +2,7 @@ import os
 import tempfile
 import argparse
 from pathlib import Path
+from contextlib import ExitStack
 
 import numpy as np
 import torch
@@ -23,7 +24,10 @@ HALO = PATCH
 OUT_NODATA = 255
 INTERNAL_NODATA = -9999.0
 
+
+use_s1 = bool(getattr(config, "USE_S1", True))
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using Sentinel-1: {use_s1}")
 
 def parse_args():
     p = argparse.ArgumentParser()
@@ -173,22 +177,22 @@ def preprocess_s1_like_training(s1_patch_raw: torch.Tensor, s1_nodata, s1_scale_
     return torch.cat([s1, ratio], dim=0)
 
 
-def load_model_for_inference(model_path: str):
+def load_model_for_inference(model_path):
     model = Sentinel2ResUNet(
-        in_channels=config.NUM_BANDS,      # should be 220
-        s1_in_channels=config.S1_BANDS,    # should be 3
+        in_channels=config.NUM_BANDS,
+        s1_in_channels=config.S1_BANDS,
+        use_s1=use_s1,
     )
 
     checkpoint = torch.load(model_path, map_location="cpu")
-    if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
-        model.load_state_dict(checkpoint["model_state_dict"])
-    else:
-        model.load_state_dict(checkpoint)
+    state_dict = checkpoint.get("model_state_dict", checkpoint)
+    model.load_state_dict(state_dict)
 
     model.to(device)
     model.eval()
-    return model
 
+    print(f"Using Sentinel-1: {use_s1}")
+    return model
 
 def predict_tile(model, s2_np, s1_np, s2_nodata, s1_nodata, nodata_eps=0):
     """
@@ -203,7 +207,14 @@ def predict_tile(model, s2_np, s1_np, s2_nodata, s1_nodata, nodata_eps=0):
         return np.ones((h, w), dtype=np.float32) * INTERNAL_NODATA
 
     s2 = normalize_s2(s2_np)
-    s1_raw = torch.from_numpy(s1_np).float()
+
+    if use_s1:
+        if s1_np is None:
+            raise ValueError("S1 data required when USE_S1=True")
+
+        s1_raw = torch.from_numpy(s1_np).float()
+    else:
+        s1_raw = None
 
     _, h, w = s2.shape
     out_sum = torch.zeros((h, w), dtype=torch.float32)
@@ -223,8 +234,14 @@ def predict_tile(model, s2_np, s1_np, s2_nodata, s1_nodata, nodata_eps=0):
                 continue
 
             s2_patch = s2[:, i:i + PATCH, j:j + PATCH]
-            s1_patch_raw = s1_raw[:, i:i + PATCH, j:j + PATCH]
-            s1_patch = preprocess_s1_like_training(s1_patch_raw, s1_nodata)
+            if use_s1:
+                s1_patch_raw = s1_raw[:, i:i + PATCH, j:j + PATCH]
+                s1_patch = preprocess_s1_like_training(
+                    s1_patch_raw,
+                    s1_nodata,
+                )
+            else:
+                s1_patch = None
 
             coords.append((i, j))
             patches_s2.append(s2_patch)
@@ -249,7 +266,11 @@ def predict_tile(model, s2_np, s1_np, s2_nodata, s1_nodata, nodata_eps=0):
 
 def _run_batch(model, coords, patches_s2, patches_s1, valid, out_sum, w_sum, use_amp):
     batch_s2 = torch.stack(patches_s2, dim=0).to(device, non_blocking=True)
-    batch_s1 = torch.stack(patches_s1, dim=0).to(device, non_blocking=True)
+
+    if use_s1:
+        batch_s1 = torch.stack(patches_s1, dim=0).to(device, non_blocking=True)
+    else:
+        batch_s1 = None
 
     with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp):
         pred = model(batch_s2, batch_s1)
@@ -409,36 +430,33 @@ def collect_year_tile_pairs(spline_root: Path, s1_root: Path, year: int, tile_al
             print(f"Skipping {tile_name} {year}: missing spline file")
             continue
 
-        s1_tile_dir = s1_root / tile_name
-        if not s1_tile_dir.exists():
-            print(f"Skipping {tile_name} {year}: missing S1 folder")
-            continue
+        if use_s1:
+            if s1_root is None:
+                raise ValueError("S1 root required when USE_S1=True")
 
-        s1_matches = sorted(
-            s1_tile_dir.glob(
-                f"{year}-{year}_*_HL_UDF_VVVHP_PYP.tif"
+            s1_tile_dir = s1_root / tile_name
+
+            if not s1_tile_dir.exists():
+                print(f"Skipping {tile_name} {year}: missing S1 folder")
+                continue
+
+            s1_matches = sorted(
+                s1_tile_dir.glob(
+                    f"{year}-{year}_*_HL_UDF_VVVHP_PYP.tif"
+                )
             )
-        )
 
-        if len(s1_matches) == 0:
-            print(
-                f"Skipping {tile_name} {year}: "
-                "no matching S1 raster"
-            )
-            continue
+            if len(s1_matches) != 1:
+                print(
+                    f"Skipping {tile_name} {year}: "
+                    f"found {len(s1_matches)} matching S1 rasters"
+                )
+                continue
 
-        if len(s1_matches) > 1:
-            print(
-                f"Skipping {tile_name} {year}: "
-                f"multiple matching S1 rasters: "
-                f"{s1_matches}"
-            )
-            continue
-
-        s1_path = s1_matches[0]
+            s1_path = s1_matches[0]
+            s1_paths.append(s1_path)
 
         spline_paths.append(s2_path)
-        s1_paths.append(s1_path)
         tile_names.append(tile_name)
 
     print(f"Usable tiles for {year}: {len(tile_names)}")
@@ -490,29 +508,23 @@ def predict_force_tiles_from_vrt_chunked(
         -32768.0,
     )
 
-    with (
-        rasterio.open(s2_vrt) as s2_src,
-        rasterio.open(s1_vrt) as s1_src,
-    ):
-        if s2_src.crs != s1_src.crs:
-            raise ValueError(
-                f"S2/S1 VRT CRS mismatch:\n"
-                f"S2: {s2_src.crs}\n"
-                f"S1: {s1_src.crs}"
-            )
+    with ExitStack() as stack:
+        s2_src = stack.enter_context(
+            rasterio.open(s2_vrt)
+        )
 
-        if s2_src.transform != s1_src.transform:
-            raise ValueError(
-                "S2 and S1 VRT transforms do not match."
-            )
+        if use_s1:
+            if s1_vrt is None:
+                raise ValueError(
+                    "S1 VRT required when USE_S1=True"
+                )
 
-        if (
-            s2_src.width != s1_src.width
-            or s2_src.height != s1_src.height
-        ):
-            raise ValueError(
-                "S2 and S1 VRT dimensions do not match."
+            s1_src = stack.enter_context(
+                rasterio.open(s1_vrt)
             )
+        else:
+            s1_src = None
+
 
         if s2_src.count != config.NUM_BANDS:
             raise ValueError(
@@ -520,11 +532,30 @@ def predict_force_tiles_from_vrt_chunked(
                 f"expected {config.NUM_BANDS}."
             )
 
-        if s1_src.count != 2:
-            raise ValueError(
-                f"S1 VRT contains {s1_src.count} bands; "
-                "expected two raw bands."
-            )
+        if use_s1:
+            if s2_src.crs != s1_src.crs:
+                raise ValueError(
+                    "S2/S1 VRT CRS mismatch"
+                )
+
+            if s2_src.transform != s1_src.transform:
+                raise ValueError(
+                    "S2 and S1 VRT transforms do not match"
+                )
+
+            if (
+                s2_src.width != s1_src.width
+                or s2_src.height != s1_src.height
+            ):
+                raise ValueError(
+                    "S2 and S1 VRT dimensions do not match"
+                )
+
+            if s1_src.count != 2:
+                raise ValueError(
+                    f"S1 VRT contains {s1_src.count} bands; "
+                    "expected two raw bands"
+                )
 
         for tile_dir in tqdm(
             tile_dirs,
@@ -692,9 +723,12 @@ def predict_force_tiles_from_vrt_chunked(
                                 window=read_window,
                             )
 
-                            s1_np = s1_src.read(
-                                window=read_window,
-                            )
+                            if use_s1:
+                                s1_np = s1_src.read(
+                                    window=read_window,
+                                )
+                            else:
+                                s1_np = None
 
                             if s2_np.shape[0] != config.NUM_BANDS:
                                 raise ValueError(
@@ -702,7 +736,7 @@ def predict_force_tiles_from_vrt_chunked(
                                     f"{tile_name}: {s2_np.shape}"
                                 )
 
-                            if s1_np.shape[0] != 2:
+                            if use_s1 and s1_np.shape[0] != 2:
                                 raise ValueError(
                                     f"Unexpected S1 shape for "
                                     f"{tile_name}: {s1_np.shape}"
@@ -717,13 +751,14 @@ def predict_force_tiles_from_vrt_chunked(
                                 stride=STRIDE,
                                 pad_value=0,
                             )
-
-                            s1_np, _, _ = pad_array_for_sliding(
-                                s1_np,
-                                patch=PATCH,
-                                stride=STRIDE,
-                                pad_value=0,
-                            )
+                            
+                            if use_s1:
+                                s1_np, _, _ = pad_array_for_sliding(
+                                    s1_np,
+                                    patch=PATCH,
+                                    stride=STRIDE,
+                                    pad_value=0,
+                                )
 
                             prediction = predict_tile(
                                 model=model,
@@ -789,17 +824,18 @@ def predict_force_tiles_from_vrt_chunked(
 
             tqdm.write(f"Wrote {output_path}")
 
-def main():
-
+def main():    
     args = parse_args()
     torch.set_num_threads(args.threads)
-
     spline_root = Path(args.spline_root or config.PREDICTION_SPLINE_ROOT)
-    s1_root = Path(args.s1_root or config.PREDICTION_S1_ROOT)
+    s1_root = (
+        Path(config.PREDICTION_S1_ROOT)
+        if use_s1
+        else None
+    )
     output_root = Path(args.out or config.PREDICTION_OUTPUT_ROOT)
     model_path = args.model or config.PREDICTION_MODEL
-    years = getattr(config, "PREDICTION_YEARS", [2018])
-    years = [args.year]
+    years = args.model or config."PREDICTION_YEARS"
 
     targets = None
     if args.tiles:
@@ -840,14 +876,28 @@ def main():
                       f"(targets: {len(targets)})")
 
             spline_vrt = tmpdir / f"spline_{year}.vrt"
-            s1_vrt = tmpdir / f"s1_{year}.vrt"
 
             print(f"Building spline VRT for {year}")
             ref_grid = derive_reference_grid(spline_paths)
-            build_temp_vrt(spline_paths, spline_vrt, reference_grid=ref_grid)
 
-            print(f"Building S1 VRT for {year}")
-            build_temp_vrt(s1_paths, s1_vrt, reference_grid=ref_grid)
+            build_temp_vrt(
+                spline_paths,
+                spline_vrt,
+                reference_grid=ref_grid,
+            )
+
+            if use_s1:
+                s1_vrt = tmpdir / f"s1_{year}.vrt"
+
+                print(f"Building S1 VRT for {year}")
+
+                build_temp_vrt(
+                    s1_paths,
+                    s1_vrt,
+                    reference_grid=ref_grid,
+                )
+            else:
+                s1_vrt = None
 
             print(
                 f"Predicting FORCE tiles with VRT context "
