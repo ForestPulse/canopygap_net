@@ -25,7 +25,7 @@ OUT_NODATA = 255
 INTERNAL_NODATA = -9999.0
 
 
-use_s1 = bool(getattr(config, "USE_S1", True))
+use_s1 = False
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"Using Sentinel-1: {use_s1}")
 
@@ -56,8 +56,8 @@ def make_hann2d(size: int, eps: float = 1e-6) -> torch.Tensor:
 blend_window = make_hann2d(PATCH)
 
 
-def load_tile_list():
-    tile_list_file = getattr(config, "PREDICTION_TILE_LIST_FILE", None)
+def load_tile_list(tile_list_file=None):
+    tile_list_file = tile_list_file or getattr(config, "PREDICTION_TILE_LIST_FILE", None)
     tile_list = getattr(config, "PREDICTION_TILE_LIST", None)
 
     if tile_list_file is not None:
@@ -471,6 +471,7 @@ def predict_force_tiles_from_vrt_chunked(
     output_root: Path,
     year: int,
     tile_allow=None,
+    output_template=None
 ):
     """
     Predict each FORCE tile directly while reading surrounding context
@@ -494,7 +495,7 @@ def predict_force_tiles_from_vrt_chunked(
             if path.name in tile_allow
         ]
 
-    output_template = getattr(
+    output_template = output_template or getattr(
         config,
         "PREDICTION_OUTPUT_FILENAME_TEMPLATE",
         "gapfraction_{year}.tif",
@@ -824,10 +825,14 @@ def predict_force_tiles_from_vrt_chunked(
 
             tqdm.write(f"Wrote {output_path}")
 
-def main():    
+def main():
+    global use_s1
+
     args = parse_args()
     torch.set_num_threads(args.threads)
     spline_root = Path(args.spline_root or config.PREDICTION_SPLINE_ROOT)
+    use_s1 = args.use_s1
+    printf(f"Using Sentinel-1: {use_s1}")
     s1_root = (
         Path(config.PREDICTION_S1_ROOT)
         if use_s1
@@ -835,19 +840,11 @@ def main():
     )
     output_root = Path(args.out or config.PREDICTION_OUTPUT_ROOT)
     model_path = args.model or config.PREDICTION_MODEL
-    years = args.model or config."PREDICTION_YEARS"
-
-    targets = None
-    if args.tiles:
-        targets = set(args.tiles)
-    elif args.tile_list_file:
-        with open(args.tile_list_file) as f:
-            targets = set(line.strip() for line in f if line.strip())
-    # else: targets stays None -> monolithic, all tiles predicted
+    years = args.years or config."PREDICTION_YEARS"
 
     model = load_model_for_inference(model_path)
 
-    #tile_allow = load_tile_list()
+    tile_allow = load_tile_list()
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmpdir = Path(tmpdir)
@@ -860,20 +857,12 @@ def main():
                 spline_root=spline_root,
                 s1_root=s1_root,
                 year=year,
-                tile_allow=None,
+                tile_allow=tile_allow,
             )
 
             if len(spline_paths) == 0:
                 print(f"No valid tiles found for year {year}")
                 continue
-
-            if targets is not None:
-                spline_paths, s1_paths, names = restrict_to_context(
-                    spline_paths, s1_paths, names,
-                    targets=targets, halo_px=HALO,
-                )
-                print(f"Context tiles for this chunk: {len(names)} "
-                      f"(targets: {len(targets)})")
 
             spline_vrt = tmpdir / f"spline_{year}.vrt"
 
@@ -911,7 +900,8 @@ def main():
                 spline_root=spline_root,
                 output_root=output_root,
                 year=year,
-                tile_allow=targets,
+                tile_allow=tile_allow,
+                output_template=args.output_template
             )
 
 
